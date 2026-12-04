@@ -33,8 +33,10 @@ nothing enforces it yet. When it does, set it there and uninstall this plugin (s
 Paperclip queues a task's first run in the same transaction that creates the task, about a second before the
 run starts. The plugin receives `issue.created` within milliseconds and removes the assignee, which makes
 Paperclip cancel that pending run ("Cancelled because issue assignee changed before the queued run could
-start"). Releasing a task restores the assignee and requests a wakeup through the host, so Paperclip's own
-admission, budget and blocker checks still apply.
+start"). Releasing a task restores the assignee; Paperclip then re-runs the cancelled first run itself as a
+scheduled retry (about 30 seconds later), so its own admission, budget and blocker checks still apply. If
+nothing has run 2 minutes after a release, the plugin requests a wakeup through the host. One consequence: in a
+limited project, a new task starts about 30 seconds later than it otherwise would, even when a slot is free.
 
 Events used: `issue.created`, `issue.updated`, `issue.relations.updated`, `agent.run.*`. A job runs every minute
 to fill free slots and apply the safety net.

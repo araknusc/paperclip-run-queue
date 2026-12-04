@@ -38,6 +38,8 @@ const recentRunEnd = new Map<string, number>(); // issueId -> last run end (ms)
 const lastActivity = new Map<string, number>(); // projectId -> last run start/end (ms)
 const issueProject = new Map<string, string>(); // issueId -> projectId (cache for run events)
 const locks = new Map<string, Promise<unknown>>();
+const awaitingRun = new Map<string, { at: number; companyId: string }>(); // released tasks not yet seen running
+const WAKE_FALLBACK_MS = 2 * 60_000;
 const startedAt = Date.now();
 const debug: Record<string, unknown>[] = []; // last 50 issue events, readable through the "debug" data key
 
@@ -88,14 +90,11 @@ const plugin = definePlugin({
     async function release(companyId: string, projectId: string, issue: IssueLike, why: string, entry?: QueueEntry) {
       const assignee = entry?.assigneeAgentId ?? issue.assigneeAgentId;
       if (assignee && issue.assigneeAgentId !== assignee) {
-        // Give the task back to its agent and wake it now. (Without the explicit wake, Paperclip only retries the
-        // cancelled first run after a back-off, through its bounded retry budget.)
+        // Give the task back to its agent. Paperclip then re-runs the first run it cancelled when the task was
+        // queued (a scheduled retry, about 30 s later). Waking it here as well would mean two runs; the minute
+        // job wakes it only if nothing has run 2 minutes after release.
         await ctx.issues.update(issue.id, { status: "todo", assigneeAgentId: assignee }, companyId);
-        await ctx.issues.requestWakeup(issue.id, companyId, {
-          reason: "run_queue_release",
-          contextSource: "plugin:coderunship.run-queue",
-          idempotencyKey: `run-queue:${issue.id}:${Date.now()}`,
-        });
+        awaitingRun.set(issue.id, { at: Date.now(), companyId });
       } else {
         await ctx.issues.update(issue.id, { status: "todo" }, companyId);
         if (assignee) await ctx.issues.requestWakeup(issue.id, companyId, {
@@ -214,6 +213,7 @@ const plugin = definePlugin({
         issueProject.set(issueId, projectId);
       }
       lastActivity.set(projectId, Date.now());
+      awaitingRun.delete(issueId);
       if (event.eventType === "agent.run.started") return;
       recentRunEnd.set(issueId, Date.now());
       // Let the next stage's run start first; then fill any free slot.
@@ -234,6 +234,20 @@ const plugin = definePlugin({
     }
 
     ctx.jobs.register("pump", async () => {
+      // Fallback: a released task that has not run within 2 minutes gets an explicit wakeup.
+      for (const [issueId, w] of [...awaitingRun]) {
+        if (Date.now() - w.at < WAKE_FALLBACK_MS) continue;
+        awaitingRun.delete(issueId);
+        const issue = (await ctx.issues.get(issueId, w.companyId)) as unknown as IssueLike | null;
+        if (issue && issue.status === "todo" && issue.assigneeAgentId && !issue.executionRunId) {
+          await ctx.issues.requestWakeup(issueId, w.companyId, {
+            reason: "run_queue_release",
+            contextSource: "plugin:coderunship.run-queue",
+            idempotencyKey: `run-queue:${issueId}:${w.at}`,
+          });
+          await log(w.companyId, `Run queue: woke ${issue.identifier} (no run 2 minutes after release)`, issueId);
+        }
+      }
       for (const [projectId, companyId] of Object.entries(await getIndex())) {
         await withLock(projectId, () => pump(companyId, projectId, "job"));
       }

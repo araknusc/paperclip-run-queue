@@ -175,6 +175,13 @@ const plugin = definePlugin({
       await setQueue(projectId, queue);
     }
 
+    /** In review, waiting at a stage whose participant is an agent (the task list leaves out executionState). */
+    async function atAgentStage(i: IssueLike, companyId: string) {
+      const full = (await ctx.issues.get(i.id, companyId)) as unknown as IssueLike | null;
+      const es = full?.executionState;
+      return Boolean(full?.assigneeAgentId) && es?.status === "pending" && ["review", "approval"].includes(String(es?.currentStageType));
+    }
+
     /** Bring tasks that were already open when the limit was set under the queue. */
     async function adopt(companyId: string, projectId: string) {
       const open = await projectIssues(companyId, projectId);
@@ -188,8 +195,7 @@ const plugin = definePlugin({
           await ctx.issues.update(i.id, { status: "backlog", assigneeAgentId: null }, companyId);
           queue.push({ issueId: i.id, queuedAt: now, assigneeAgentId: i.assigneeAgentId, mode: "hold", prevStatus: i.status });
           names.push(`${i.identifier} (${i.status})`);
-        } else if (i.status === "in_review" && i.executionState?.status === "pending"
-          && ["review", "approval"].includes(String(i.executionState?.currentStageType))) {
+        } else if (i.status === "in_review" && await atAgentStage(i, companyId)) {
           queue.push({ issueId: i.id, queuedAt: now, assigneeAgentId: i.assigneeAgentId, mode: "wake" });
           names.push(`${i.identifier} (review stage)`);
         }

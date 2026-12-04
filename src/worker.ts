@@ -1,0 +1,326 @@
+// Run queue: limits how many tasks run at once in a project.
+//
+// How a task is held: it is moved to `backlog` and unassigned, and its assignee is kept in this plugin's queue.
+// Paperclip queues an assignment run in the same transaction that creates a task, so a status change alone is
+// too late; changing the assignee cancels that pending run ("Cancelled before issue reassignment").
+// How it is released: back to `todo` with its assignee restored, which wakes the agent the normal way, so
+// Paperclip's own admission, budget and blocker checks still apply.
+//
+// A task counts as running while it has a live run, and for RECENT_MS after its last run ends (so the gap
+// between one review stage and the next does not let another task in). A task waiting on the board, or on
+// another task, has no runs and so does not hold a slot.
+//
+// Never queued: a subtask of open work, and a task that open work is blocked by (no deadlocks), and anything
+// the board (a human) moves to `todo` itself.
+import { definePlugin, runWorker, type PluginContext, type PluginEvent } from "@paperclipai/plugin-sdk";
+
+const RECENT_MS = 3 * 60_000;
+const IDLE_RELEASE_MS = 30 * 60_000;
+const TERMINAL = new Set(["done", "cancelled"]);
+const PRIORITY_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+
+type Settings = { limit: number | null; companyId: string };
+type QueueEntry = { issueId: string; queuedAt: string; assigneeAgentId: string | null };
+type IssueLike = {
+  id: string;
+  identifier?: string | null;
+  title: string;
+  status: string;
+  priority: string;
+  projectId: string | null;
+  parentId: string | null;
+  assigneeAgentId: string | null;
+  executionRunId: string | null;
+  createdAt?: string | Date;
+};
+
+const recentRunEnd = new Map<string, number>(); // issueId -> last run end (ms)
+const lastActivity = new Map<string, number>(); // projectId -> last run start/end (ms)
+const issueProject = new Map<string, string>(); // issueId -> projectId (cache for run events)
+const locks = new Map<string, Promise<unknown>>();
+const startedAt = Date.now();
+const debug: Record<string, unknown>[] = []; // last 50 issue events, readable through the "debug" data key
+
+/** Serialise work per project so events and the minute job never interleave on one queue. */
+function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = locks.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  locks.set(key, next.finally(() => { if (locks.get(key) === next) locks.delete(key); }));
+  return next;
+}
+
+const plugin = definePlugin({
+  async setup(ctx) {
+    const st = {
+      settings: (projectId: string) => ({ scopeKind: "project" as const, scopeId: projectId, stateKey: "settings" }),
+      queue: (projectId: string) => ({ scopeKind: "project" as const, scopeId: projectId, stateKey: "queue" }),
+      index: { scopeKind: "instance" as const, stateKey: "limited-projects" },
+    };
+    const getSettings = async (projectId: string) => ((await ctx.state.get(st.settings(projectId))) as Settings | null) ?? null;
+    const getQueue = async (projectId: string) => ((await ctx.state.get(st.queue(projectId))) as QueueEntry[] | null) ?? [];
+    const setQueue = (projectId: string, q: QueueEntry[]) => ctx.state.set(st.queue(projectId), q);
+    const getIndex = async () => ((await ctx.state.get(st.index)) as Record<string, string> | null) ?? {};
+
+    const log = (companyId: string, message: string, issueId?: string, metadata?: Record<string, unknown>) =>
+      ctx.activity.log({ companyId, message, entityType: issueId ? "issue" : undefined, entityId: issueId, metadata })
+        .catch((e) => ctx.logger.warn("activity log failed", { error: String(e) }));
+
+    const projectIssues = async (companyId: string, projectId: string) =>
+      ((await ctx.issues.list({ companyId, projectId, limit: 1000 })) as unknown as IssueLike[])
+        .filter((i) => !TERMINAL.has(i.status));
+
+    const isRunning = (i: IssueLike, now = Date.now()) =>
+      Boolean(i.executionRunId) || now - (recentRunEnd.get(i.id) ?? 0) < RECENT_MS;
+
+    /** Open work needs this task: it is a subtask of an open task, or an open task is blocked by it. */
+    async function isNeededByOpenWork(issue: IssueLike, companyId: string, open: IssueLike[], queued: Set<string>) {
+      const openIds = new Set(open.filter((i) => !queued.has(i.id)).map((i) => i.id));
+      if (issue.parentId && openIds.has(issue.parentId)) return true;
+      const rel = await ctx.issues.relations.get(issue.id, companyId);
+      return rel.blocks.some((b) => openIds.has(b.id));
+    }
+
+    async function blockersDone(issueId: string, companyId: string) {
+      const rel = await ctx.issues.relations.get(issueId, companyId);
+      return rel.blockedBy.every((b) => TERMINAL.has(String((b as { status?: string }).status)));
+    }
+
+    async function release(companyId: string, projectId: string, issue: IssueLike, why: string, entry?: QueueEntry) {
+      const assignee = entry?.assigneeAgentId ?? issue.assigneeAgentId;
+      if (assignee && issue.assigneeAgentId !== assignee) {
+        // Give the task back to its agent and wake it now. (Without the explicit wake, Paperclip only retries the
+        // cancelled first run after a back-off, through its bounded retry budget.)
+        await ctx.issues.update(issue.id, { status: "todo", assigneeAgentId: assignee }, companyId);
+        await ctx.issues.requestWakeup(issue.id, companyId, {
+          reason: "run_queue_release",
+          contextSource: "plugin:coderunship.run-queue",
+          idempotencyKey: `run-queue:${issue.id}:${Date.now()}`,
+        });
+      } else {
+        await ctx.issues.update(issue.id, { status: "todo" }, companyId);
+        if (assignee) await ctx.issues.requestWakeup(issue.id, companyId, {
+          reason: "run_queue_release",
+          contextSource: "plugin:coderunship.run-queue",
+          idempotencyKey: `run-queue:${issue.id}:${Date.now()}`,
+        });
+      }
+      recentRunEnd.set(issue.id, Date.now()); // holds the slot until its run starts
+      lastActivity.set(projectId, Date.now());
+      await log(companyId, `Run queue: started ${issue.identifier ?? issue.id} (${why})`, issue.id, { why });
+    }
+
+    /** Start queued tasks while the project is below its limit. */
+    async function pump(companyId: string, projectId: string, reason: string) {
+      const settings = await getSettings(projectId);
+      let queue = await getQueue(projectId);
+      if (!queue.length) return;
+      const open = await projectIssues(companyId, projectId);
+      const byId = new Map(open.map((i) => [i.id, i]));
+      // Forget entries that finished, vanished, or were moved out of backlog by someone else.
+      queue = queue.filter((e) => byId.get(e.issueId)?.status === "backlog");
+      const queued = new Set(queue.map((e) => e.issueId));
+
+      // 1. Work that open tasks depend on starts at once, whatever the limit.
+      for (const e of [...queue]) {
+        const issue = byId.get(e.issueId)!;
+        if (await isNeededByOpenWork(issue, companyId, open, queued)) {
+          await release(companyId, projectId, issue, "needed by open work", e);
+          queue = queue.filter((x) => x.issueId !== e.issueId);
+          queued.delete(e.issueId);
+        }
+      }
+
+      // 2. Below the limit (or no limit any more): next by priority, then queue order.
+      const limit = settings?.limit ?? Infinity;
+      const order = (e: QueueEntry) => [PRIORITY_RANK[byId.get(e.issueId)!.priority] ?? 9, Date.parse(e.queuedAt)] as const;
+      const candidates = [...queue].sort((a, b) => order(a)[0] - order(b)[0] || order(a)[1] - order(b)[1]);
+      let running = open.filter((i) => !queued.has(i.id) && isRunning(i)).length;
+      const idleFor = Date.now() - Math.max(lastActivity.get(projectId) ?? startedAt, startedAt);
+      let idleRelease = reason === "job" && idleFor > IDLE_RELEASE_MS;
+
+      for (const e of candidates) {
+        if (running >= limit && !idleRelease) break;
+        const issue = byId.get(e.issueId)!;
+        if (!(await blockersDone(issue.id, companyId))) continue; // starts when its blockers finish
+        await release(companyId, projectId, issue, idleRelease ? `project idle for ${Math.round(idleFor / 60000)} min` : "slot free", e);
+        queue = queue.filter((x) => x.issueId !== e.issueId);
+        running++;
+        idleRelease = false;
+      }
+      await setQueue(projectId, queue);
+    }
+
+    /**
+     * A task was created or changed. In a project with a limit, every new `todo` task is taken off its agent at
+     * once (one call, before Paperclip starts the assignment run, which it queues in the same transaction that
+     * creates the task) and put in the queue; `pump` then hands it straight back if a slot is free or open work
+     * needs it. Deciding first would be too slow: the run starts about a second after the task is created.
+     */
+    async function onIssue(event: PluginEvent) {
+      if (event.actorType === "plugin" || !event.entityId) return;
+      const companyId = event.companyId;
+      const issue = (await ctx.issues.get(event.entityId, companyId)) as unknown as IssueLike | null;
+      debug.push({ at: new Date().toISOString(), type: event.eventType, actor: event.actorType ?? null, issue: issue?.identifier ?? null,
+        status: issue?.status ?? null, run: issue?.executionRunId ?? null, lagMs: Date.now() - Date.parse(event.occurredAt) });
+      if (debug.length > 50) debug.shift();
+      if (!issue?.projectId) return;
+      issueProject.set(issue.id, issue.projectId);
+      const projectId = issue.projectId;
+      const settings = await getSettings(projectId);
+
+      // A human moving an existing task to todo starts it now (override). New tasks always queue, whoever made them.
+      const humanStart = event.actorType === "user" && event.eventType === "issue.updated";
+      const holdNow = Boolean(settings?.limit) && issue.status === "todo" && !humanStart && Boolean(issue.assigneeAgentId);
+      if (holdNow && !issue.executionRunId) {
+        await ctx.issues.update(issue.id, { status: "backlog", assigneeAgentId: null }, companyId);
+      }
+
+      await withLock(projectId, async () => {
+        let queue = await getQueue(projectId);
+        const entry = queue.find((e) => e.issueId === issue.id);
+
+        if (entry && !holdNow && issue.status !== "backlog") {
+          // Someone moved a queued task. The board's choice stands (and gets its agent back).
+          queue = queue.filter((e) => e.issueId !== issue.id);
+          await setQueue(projectId, queue);
+          if (event.actorType === "user" && !TERMINAL.has(issue.status) && !issue.assigneeAgentId && entry.assigneeAgentId) {
+            await ctx.issues.update(issue.id, { assigneeAgentId: entry.assigneeAgentId }, companyId);
+          }
+          if (event.actorType === "user") await log(companyId, `Run queue: ${issue.identifier} taken out of the queue by the board`, issue.id);
+          return;
+        }
+        if (!holdNow) return;
+        if (issue.executionRunId) {
+          ctx.logger.warn("too late to queue: run already started", { issue: issue.identifier });
+          return;
+        }
+        if (!entry) queue.push({ issueId: issue.id, queuedAt: new Date().toISOString(), assigneeAgentId: issue.assigneeAgentId });
+        await setQueue(projectId, queue);
+        await pump(companyId, projectId, "new task");
+        if ((await getQueue(projectId)).some((e) => e.issueId === issue.id)) {
+          await log(companyId, `Run queue: ${issue.identifier} queued`, issue.id);
+        }
+      });
+    }
+
+    async function onRun(event: PluginEvent<{ issueId?: string | null }>) {
+      const issueId = event.payload?.issueId;
+      if (!issueId) return;
+      let projectId = issueProject.get(issueId);
+      if (!projectId) {
+        const issue = (await ctx.issues.get(issueId, event.companyId)) as unknown as IssueLike | null;
+        if (!issue?.projectId) return;
+        projectId = issue.projectId;
+        issueProject.set(issueId, projectId);
+      }
+      lastActivity.set(projectId, Date.now());
+      if (event.eventType === "agent.run.started") return;
+      recentRunEnd.set(issueId, Date.now());
+      // Let the next stage's run start first; then fill any free slot.
+      setTimeout(() => {
+        void withLock(projectId!, () => pump(event.companyId, projectId!, "run ended"))
+          .catch((e) => ctx.logger.error("pump failed", { error: String(e) }));
+      }, RECENT_MS + 5_000);
+    }
+
+    ctx.events.on("issue.created", (e) => onIssue(e).catch((err) => ctx.logger.error("issue.created", { error: String(err) })));
+    ctx.events.on("issue.updated", (e) => onIssue(e).catch((err) => ctx.logger.error("issue.updated", { error: String(err) })));
+    ctx.events.on("issue.relations.updated", async (e) => {
+      const issue = e.entityId ? ((await ctx.issues.get(e.entityId, e.companyId)) as unknown as IssueLike | null) : null;
+      if (issue?.projectId) await withLock(issue.projectId, () => pump(e.companyId, issue.projectId!, "relations"));
+    });
+    for (const t of ["agent.run.started", "agent.run.finished", "agent.run.failed", "agent.run.cancelled"] as const) {
+      ctx.events.on(t, (e) => onRun(e as PluginEvent<{ issueId?: string | null }>).catch((err) => ctx.logger.error(t, { error: String(err) })));
+    }
+
+    ctx.jobs.register("pump", async () => {
+      for (const [projectId, companyId] of Object.entries(await getIndex())) {
+        await withLock(projectId, () => pump(companyId, projectId, "job"));
+      }
+    });
+
+    ctx.data.register("debug", async () => ({ startedAt: new Date(startedAt).toISOString(), events: debug }));
+
+    // ---------- UI data and actions ----------
+    ctx.data.register("project-queue", async (params) => {
+      const companyId = String(params.companyId ?? "");
+      const projectId = String(params.projectId ?? "");
+      if (!companyId || !projectId) return null;
+      const [settings, queue, open, agents] = await Promise.all([
+        getSettings(projectId), getQueue(projectId), projectIssues(companyId, projectId), ctx.agents.list({ companyId }),
+      ]);
+      const agentName = new Map(agents.map((a) => [a.id, a.name]));
+      const byId = new Map(open.map((i) => [i.id, i]));
+      const queued = new Set(queue.map((e) => e.issueId));
+      const view = (i: IssueLike) => ({ id: i.id, identifier: i.identifier, title: i.title, priority: i.priority, status: i.status,
+        agent: i.assigneeAgentId ? agentName.get(i.assigneeAgentId) ?? null : null });
+      const order = (e: QueueEntry) => [PRIORITY_RANK[byId.get(e.issueId)?.priority ?? "low"] ?? 9, Date.parse(e.queuedAt)] as const;
+      return {
+        limit: settings?.limit ?? null,
+        running: open.filter((i) => !queued.has(i.id) && isRunning(i)).map((i) => ({ ...view(i), live: Boolean(i.executionRunId) })),
+        queue: [...queue].filter((e) => byId.has(e.issueId))
+          .sort((a, b) => order(a)[0] - order(b)[0] || order(a)[1] - order(b)[1])
+          .map((e, n) => ({ ...view(byId.get(e.issueId)!), agent: e.assigneeAgentId ? agentName.get(e.assigneeAgentId) ?? null : null, position: n + 1, queuedAt: e.queuedAt })),
+        lastActivityAt: lastActivity.has(projectId) ? new Date(lastActivity.get(projectId)!).toISOString() : null,
+      };
+    });
+
+    ctx.actions.register("set-limit", async (params) => {
+      const companyId = String(params.companyId ?? "");
+      const projectId = String(params.projectId ?? "");
+      const raw = params.limit;
+      const limit = raw === null || raw === "" || raw === undefined ? null : Math.max(1, Math.floor(Number(raw)));
+      if (!companyId || !projectId || (limit !== null && !Number.isFinite(limit))) throw new Error("companyId, projectId and a limit of 1 or more (or empty for none) are required");
+      await ctx.state.set(st.settings(projectId), { limit, companyId } satisfies Settings);
+      const index = await getIndex();
+      if (limit === null) delete index[projectId]; else index[projectId] = companyId;
+      await ctx.state.set(st.index, index);
+      await log(companyId, limit === null ? "Run queue: limit removed" : `Run queue: limit set to ${limit}`, undefined, { projectId });
+      // Removing the limit releases everything queued; lowering it never stops running work.
+      await withLock(projectId, () => pump(companyId, projectId, "limit changed"));
+      return { ok: true, limit };
+    });
+
+    ctx.actions.register("release", async (params) => {
+      const companyId = String(params.companyId ?? "");
+      const projectId = String(params.projectId ?? "");
+      const issueId = String(params.issueId ?? "");
+      return withLock(projectId, async () => {
+        const queue = await getQueue(projectId);
+        if (!queue.some((e) => e.issueId === issueId)) return { ok: false, reason: "not queued" };
+        const issue = (await ctx.issues.get(issueId, companyId)) as unknown as IssueLike | null;
+        const entry = queue.find((e) => e.issueId === issueId);
+        if (issue && !TERMINAL.has(issue.status)) await release(companyId, projectId, issue, "started by the board", entry);
+        await setQueue(projectId, queue.filter((e) => e.issueId !== issueId));
+        return { ok: true };
+      });
+    });
+
+    // Before uninstalling: put every queued task back to todo, in every project (or one project).
+    ctx.actions.register("release-all", async (params) => {
+      const only = params.projectId ? String(params.projectId) : null;
+      const index = await getIndex();
+      let released = 0;
+      const projects = only ? [[only, String(params.companyId ?? index[only] ?? "")]] : Object.entries(index);
+      for (const [projectId, companyId] of projects) {
+        await withLock(projectId, async () => {
+          for (const e of await getQueue(projectId)) {
+            const issue = (await ctx.issues.get(e.issueId, companyId)) as unknown as IssueLike | null;
+            if (issue?.status === "backlog") { await release(companyId, projectId, issue, "release all", e); released++; }
+          }
+          await setQueue(projectId, []);
+        });
+      }
+      return { ok: true, released };
+    });
+  },
+
+  async onHealth() {
+    return { status: "ok", details: { trackedIssues: issueProject.size } };
+  },
+});
+
+export default plugin;
+runWorker(plugin, import.meta.url);
+
+export type { PluginContext };

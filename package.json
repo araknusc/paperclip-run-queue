@@ -1,0 +1,33 @@
+{
+  "name": "@coderunship/paperclip-run-queue",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "Paperclip plugin: limit how many tasks run at once per project and queue the rest.",
+  "license": "UNLICENSED",
+  "scripts": {
+    "build": "node ./esbuild.config.mjs",
+    "dev": "node ./esbuild.config.mjs --watch",
+    "typecheck": "tsc --noEmit"
+  },
+  "paperclipPlugin": {
+    "manifest": "./dist/manifest.js",
+    "worker": "./dist/worker.js",
+    "ui": "./dist/ui/"
+  },
+  "keywords": ["paperclip", "plugin", "queue", "concurrency"],
+  "dependencies": {
+    "@paperclipai/plugin-sdk": "2026.1117.0"
+  },
+  "devDependencies": {
+    "@paperclipai/shared": "2026.1117.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.2.18",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.9.0"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "engines": { "node": ">=24.11.0" }
+}

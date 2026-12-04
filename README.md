@@ -1,0 +1,77 @@
+# Run queue: a Paperclip plugin
+
+Limits how many tasks run at once in a Paperclip project. New tasks beyond the limit wait in a queue and start
+automatically, highest priority first, as running tasks finish.
+
+Why: agents on a subscription plan share one usage window. When many tasks start together, for example after a
+gate is approved, every agent runs at once and the window is spent in an hour. A per-project limit keeps work
+flowing steadily instead.
+
+Paperclip has a per-project `maxConcurrentTasks` setting in its database (since v2026.11), but in v2026.1117.0
+nothing enforces it yet. When it does, set it there and uninstall this plugin (see "Uninstall").
+
+## What it does
+
+- **Limit per project.** Set it in the project's **Run queue** tab. Projects without a limit are not touched.
+- **New tasks queue.** In a limited project, every new task in To do is taken off its agent and moved to
+  Backlog straight away, then handed back at once if a slot is free. A queued task shows as Backlog and
+  unassigned; the queue remembers its agent.
+- **Running** means a task has a live run, or had one in the last 3 minutes (so the hand-over from one review
+  stage to the next does not let another task in). A task waiting for the board or for another task has no runs
+  and does not hold a slot.
+- **No deadlocks.** A queued task starts at once, whatever the limit, if it is a subtask of open work or if an
+  open task is blocked by it.
+- **Order.** Priority (critical, high, medium, low), then the time it was queued. A queued task whose own
+  blockers are unfinished waits for them.
+- **Safety net.** If tasks are queued but the project has had no runs for 30 minutes, the next one starts.
+- **The board overrides.** Moving a queued task to To do yourself starts it now and gives it back its agent.
+  "Start now" in the panel does the same.
+- **Audit.** Every queue, release and override is written to the activity log as `Run queue: …`.
+
+## How it works
+
+Paperclip queues a task's first run in the same transaction that creates the task, about a second before the
+run starts. The plugin receives `issue.created` within milliseconds and removes the assignee, which makes
+Paperclip cancel that pending run ("Cancelled because issue assignee changed before the queued run could
+start"). Releasing a task restores the assignee and requests a wakeup through the host, so Paperclip's own
+admission, budget and blocker checks still apply.
+
+Events used: `issue.created`, `issue.updated`, `issue.relations.updated`, `agent.run.*`. A job runs every minute
+to fill free slots and apply the safety net.
+
+## Install
+
+Requires Paperclip 2026.1117.0 or later and Node 24.11+.
+
+```bash
+npm install
+npm run build
+# Local install (trusted code from this folder):
+paperclipai plugin install /absolute/path/to/paperclip-run-queue
+# or: curl -X POST http://127.0.0.1:3100/api/plugins/install -H "content-type: application/json" \
+#       -d '{"packageName":"/absolute/path/to/paperclip-run-queue","isLocalPath":true}'
+```
+
+Then open a project, choose the **Run queue** tab, and set the limit.
+
+After changing the code, run `npm run build`, then disable and enable the plugin (Settings → Plugins, or
+`POST /api/plugins/<id>/disable` and `/enable`) so the worker loads the new build.
+
+For other installations, publish the package to npm (public or a private registry) and install it by name:
+`paperclipai plugin install @coderunship/paperclip-run-queue`.
+
+## Uninstall
+
+1. In each limited project's **Run queue** tab, click **Release all** (or call the `release-all` action with no
+   project to release every project). Queued tasks go back to To do with their agents.
+2. `paperclipai plugin uninstall coderunship.run-queue`
+
+Uninstalling without releasing leaves queued tasks in Backlog without an assignee.
+
+## Limits
+
+- The limit is soft: a task already running when another needs to start for it (a subtask or a blocker) can
+  briefly mean two runs in a project.
+- A run that has already started is never stopped. If the plugin is disabled when tasks are created, they are
+  not queued.
+- Tested on Paperclip 2026.1117.0 (Windows, local_trusted mode).

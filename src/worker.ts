@@ -63,7 +63,8 @@ const locks = new Map<string, Promise<unknown>>();
 const awaitingRun = new Map<string, { at: number; companyId: string }>(); // released tasks not yet seen running
 const WAKE_FALLBACK_MS = 2 * 60_000;
 const startedAt = Date.now();
-const debug: Record<string, unknown>[] = []; // last 50 issue events, readable through the "debug" data key
+const debug: Record<string, unknown>[] = [];
+const lastPump = new Map<string, unknown>(); // projectId -> last pump decision, for the "debug" data key // last 50 issue events, readable through the "debug" data key
 
 /** Serialise work per project so events and the minute job never interleave on one queue. */
 function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -108,7 +109,7 @@ const plugin = definePlugin({
     const stillQueued = (e: QueueEntry, i: IssueLike | undefined) =>
       !!i && (e.mode === "wake" ? i.status === "in_review" && !i.executionRunId : i.status === "backlog");
 
-    const wake = (issueId: string, companyId: string) => ctx.issues.requestWakeup(issueId, companyId, {
+    const wake = (issueId: string, companyId: string): Promise<{ queued: boolean }> => ctx.issues.requestWakeup(issueId, companyId, {
       reason: "run_queue_release",
       contextSource: "plugin:coderunship.run-queue",
       idempotencyKey: `run-queue:${issueId}:${Date.now()}`,
@@ -119,14 +120,16 @@ const plugin = definePlugin({
       return rel.blockedBy.every((b) => TERMINAL.has(String((b as { status?: string }).status)));
     }
 
-    async function release(companyId: string, projectId: string, issue: IssueLike, why: string, entry?: QueueEntry) {
+    /** Returns false when Paperclip would not start the task (the slot stays free and the board is told why). */
+    async function release(companyId: string, projectId: string, issue: IssueLike, why: string, entry?: QueueEntry): Promise<boolean> {
       const assignee = entry?.assigneeAgentId ?? issue.assigneeAgentId;
+      let woke: { queued: boolean } | null = null;
       if (entry?.mode === "wake") {
-        await wake(issue.id, companyId); // agent review stage: the task itself was never changed
+        woke = await wake(issue.id, companyId); // agent review stage: the task itself was never changed
       } else if (entry?.prevStatus) {
         // Was already open when the limit was set: no cancelled first run to retry, so wake it now.
         await ctx.issues.update(issue.id, { status: entry.prevStatus as "todo" | "in_progress", assigneeAgentId: assignee }, companyId);
-        if (assignee) await wake(issue.id, companyId);
+        if (assignee) woke = await wake(issue.id, companyId);
       } else if (assignee && issue.assigneeAgentId !== assignee) {
         // Give the task back to its agent. Paperclip then re-runs the first run it cancelled when the task was
         // queued (a scheduled retry, about 30 s later). Waking it here as well would mean two runs; the minute
@@ -137,9 +140,16 @@ const plugin = definePlugin({
         await ctx.issues.update(issue.id, { status: "todo" }, companyId);
         if (assignee) await wake(issue.id, companyId);
       }
+      if (woke && !woke.queued) {
+        // Paperclip refused the wake, e.g. "execution_reconciliation_required" after a failed run: only the board
+        // can restart it (retry). Leave the slot free.
+        await log(companyId, `Run queue: ${issue.identifier ?? issue.id} was not started: Paperclip declined the wake (the task needs the board, for example a retry)`, issue.id, { why });
+        return false;
+      }
       recentRunEnd.set(issue.id, Date.now()); // holds the slot until its run starts
       lastActivity.set(projectId, Date.now());
       await log(companyId, `Run queue: started ${issue.identifier ?? issue.id} (${why})`, issue.id, { why });
+      return true;
     }
 
     /** Start queued tasks while the project is below its limit. */
@@ -161,17 +171,21 @@ const plugin = definePlugin({
       let running = open.filter((i) => !queued.has(i.id) && isRunning(i)).length;
       const idleFor = Date.now() - Math.max(lastActivity.get(projectId) ?? startedAt, startedAt);
       let idleRelease = reason === "job" && idleFor > IDLE_RELEASE_MS;
+      const skips: string[] = [];
 
       for (const e of candidates) {
         if (running >= limit && !idleRelease) break;
         const issue = byId.get(e.issueId)!;
-        if (e.assigneeAgentId && paused.has(e.assigneeAgentId)) continue; // waits until its agent is resumed
-        if (!(await blockersDone(issue.id, companyId))) continue; // starts when its blockers finish
-        await release(companyId, projectId, issue, idleRelease ? `project idle for ${Math.round(idleFor / 60000)} min` : "slot free", e);
+        if (e.assigneeAgentId && paused.has(e.assigneeAgentId)) { skips.push(`${issue.identifier}: agent paused`); continue; }
+        if (!(await blockersDone(issue.id, companyId))) { skips.push(`${issue.identifier}: blockers open`); continue; }
+        const started = await release(companyId, projectId, issue, idleRelease ? `project idle for ${Math.round(idleFor / 60000)} min` : "slot free", e);
         queue = queue.filter((x) => x.issueId !== e.issueId);
+        if (!started) { skips.push(`${issue.identifier}: wake declined`); continue; }
         running++;
         idleRelease = false;
       }
+      lastPump.set(projectId, { at: new Date().toISOString(), reason, limit, running, paused: [...paused].length, skips,
+        order: candidates.map((e) => byId.get(e.issueId)?.identifier) });
       await setQueue(projectId, queue);
     }
 
@@ -310,7 +324,7 @@ const plugin = definePlugin({
       }
     }
 
-    ctx.data.register("debug", async () => ({ startedAt: new Date(startedAt).toISOString(), events: debug }));
+    ctx.data.register("debug", async () => ({ startedAt: new Date(startedAt).toISOString(), events: debug, pumps: Object.fromEntries(lastPump) }));
 
     // ---------- UI data and actions ----------
     ctx.data.register("project-queue", async (params) => {

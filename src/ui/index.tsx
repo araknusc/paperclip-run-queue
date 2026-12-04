@@ -69,7 +69,8 @@ export function QueueTab({ context }: PluginDetailTabProps) {
           </button>
           <span style={muted}>
             Empty means no limit. New tasks beyond the limit wait here and start by priority as running tasks finish.
-            Subtasks and tasks that open work is blocked by always start at once. Moving a task to To do yourself skips the queue.
+            Tasks that open work is blocked by, and subtasks of a running task, go to the front. Nothing starts for a paused
+            agent. Moving a queued task to To do yourself skips the queue.
           </span>
         </div>
       </div>

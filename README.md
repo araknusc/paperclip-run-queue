@@ -19,8 +19,9 @@ nothing enforces it yet. When it does, set it there and uninstall this plugin (s
 - **Running** means a task has a live run, or had one in the last 3 minutes (so the hand-over from one review
   stage to the next does not let another task in). A task waiting for the board or for another task has no runs
   and does not hold a slot.
-- **No deadlocks.** A queued task starts at once, whatever the limit, if it is a subtask of open work or if an
-  open task is blocked by it.
+- **No deadlocks.** A task waiting on another task, or on the board, has no runs and so frees its slot. Tasks
+  that open work is blocked by, and subtasks of a running task, go to the front of the queue.
+- **Paused agents.** Nothing is released to a paused agent; its tasks wait until it is resumed.
 - **Order.** Priority (critical, high, medium, low), then the time it was queued. A queued task whose own
   blockers are unfinished waits for them.
 - **Safety net.** If tasks are queued but the project has had no runs for 30 minutes, the next one starts.
@@ -54,7 +55,13 @@ paperclipai plugin install /absolute/path/to/paperclip-run-queue
 #       -d '{"packageName":"/absolute/path/to/paperclip-run-queue","isLocalPath":true}'
 ```
 
-Then open a project, choose the **Run queue** tab, and set the limit.
+Then, for each company that uses it, save the plugin's settings once (Settings → Plugins → Run queue → Save,
+or `POST /api/plugins/<id>/config {"companyId":"<company id>","configJson":{}}`). This authorises the plugin's
+minute job to act for that company; without it the job fails with "company context is required".
+
+Then open a project, choose the **Run queue** tab, and set the limit. Setting a limit also queues work that is
+already open in the project: tasks in To do or In progress (they get their status back when released) and tasks
+waiting at an agent's review stage (left as they are; releasing one wakes its reviewer).
 
 After changing the code, run `npm run build`, then disable and enable the plugin (Settings → Plugins, or
 `POST /api/plugins/<id>/disable` and `/enable`) so the worker loads the new build.

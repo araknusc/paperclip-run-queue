@@ -84,3 +84,7 @@ Uninstalling without releasing leaves queued tasks in Backlog without an assigne
 - A run that has already started is never stopped. If the plugin is disabled when tasks are created, they are
   not queued.
 - Tested on Paperclip 2026.1117.0 (Windows, local_trusted mode).
+
+## Licence
+
+MIT. See [LICENSE](LICENSE). Issues and pull requests are welcome.

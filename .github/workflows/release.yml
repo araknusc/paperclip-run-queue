@@ -1,0 +1,49 @@
+name: Release
+
+# Publishing a GitHub release (tag vX.Y.Z) runs the full check and publishes that exact commit to npm.
+# npm trusted publishing: npm trusts this repository and this workflow file, so no npm token is stored anywhere,
+# and every version gets a provenance attestation linking it to this run.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Check and publish to npm
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write # lets npm verify this run (trusted publishing and provenance)
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          cache: npm
+      - name: Use an npm with trusted publishing
+        run: npm install -g npm@latest
+      - name: Tag, package and plugin manifest versions match
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          pkg="$(node -p 'require("./package.json").version')"
+          man="$(grep -oE 'version: "[^"]+"' src/manifest.ts | head -1 | cut -d'"' -f2)"
+          echo "tag=$tag package=$pkg manifest=$man"
+          if [ "$tag" != "$pkg" ] || [ "$tag" != "$man" ]; then
+            echo "::error::Release tag v$tag must match package.json ($pkg) and src/manifest.ts ($man)"; exit 1
+          fi
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+      - name: Unit tests with coverage (95% minimum)
+        run: npm run coverage
+      - name: Publish
+        run: |
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then tag=next; else tag=latest; fi
+          npm publish --access public --provenance --tag "$tag"

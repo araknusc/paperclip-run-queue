@@ -39,7 +39,9 @@ type QueueEntry = {
   issueId: string;
   queuedAt: string;
   assigneeAgentId: string | null;
-  mode?: "hold" | "wake"; // hold: task parked in backlog, unassigned. wake: task left as it is (agent review stage).
+  // hold: task parked in backlog, unassigned. wake: task left as it is (agent review stage).
+  // resume: a review-stage task Paperclip moved to blocked during an outage; left blocked until released.
+  mode?: "hold" | "wake" | "resume";
   prevStatus?: string; // for tasks that were already open when the limit was set
 };
 type IssueLike = {
@@ -52,7 +54,12 @@ type IssueLike = {
   parentId: string | null;
   assigneeAgentId: string | null;
   executionRunId: string | null;
-  executionState?: { status?: string | null; currentStageType?: string | null } | null;
+  executionState?: {
+    status?: string | null;
+    currentStageType?: string | null;
+    currentParticipant?: { type?: string | null; agentId?: string | null } | null;
+  } | null;
+  updatedAt?: string | Date;
   createdAt?: string | Date;
 };
 
@@ -64,13 +71,24 @@ const awaitingRun = new Map<string, { at: number; companyId: string }>(); // rel
 const WAKE_FALLBACK_MS = 2 * 60_000;
 const startedAt = Date.now();
 const debug: Record<string, unknown>[] = [];
-const lastPump = new Map<string, unknown>(); // projectId -> last pump decision, for the "debug" data key // last 50 issue events, readable through the "debug" data key
+const lastPump = new Map<string, unknown>(); // projectId -> last pump decision, for the "debug" data key
+const stoppedCache = new Map<string, { updatedAt: string; stopped: boolean }>(); // issueId -> last verdict
+
+/**
+ * Comments Paperclip's recovery service posts when it gives up on a task and moves it to blocked: the reviewer could
+ * not be started, or the retry budget ran out. These tasks need nothing from the board except a restart.
+ */
+export const RECOVERY_COMMENT = /^Paperclip (cannot (safely )?continue|retried (the pending execution-review participant|this issue's run))/;
 
 /** Serialise work per project so events and the minute job never interleave on one queue. */
 function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = locks.get(key) ?? Promise.resolve();
   const next = prev.catch(() => undefined).then(fn);
-  locks.set(key, next.finally(() => { if (locks.get(key) === next) locks.delete(key); }));
+  // The stored tail must never reject: nothing awaits it once the queue is idle, and an unhandled rejection
+  // would bring the worker down. Callers still get `next`, which does reject.
+  const tail = next.then(() => undefined, () => undefined);
+  locks.set(key, tail);
+  void tail.then(() => { if (locks.get(key) === tail) locks.delete(key); });
   return next;
 }
 
@@ -107,7 +125,9 @@ const plugin = definePlugin({
 
     /** Still waiting in the queue (not finished, moved by someone, or started by Paperclip itself). */
     const stillQueued = (e: QueueEntry, i: IssueLike | undefined) =>
-      !!i && (e.mode === "wake" ? i.status === "in_review" && !i.executionRunId : i.status === "backlog");
+      !!i && (e.mode === "wake" ? i.status === "in_review" && !i.executionRunId
+        : e.mode === "resume" ? i.status === "blocked" && !i.executionRunId
+        : i.status === "backlog");
 
     const wake = (issueId: string, companyId: string): Promise<{ queued: boolean }> => ctx.issues.requestWakeup(issueId, companyId, {
       reason: "run_queue_release",
@@ -126,6 +146,10 @@ const plugin = definePlugin({
       let woke: { queued: boolean } | null = null;
       if (entry?.mode === "wake") {
         woke = await wake(issue.id, companyId); // agent review stage: the task itself was never changed
+      } else if (entry?.mode === "resume") {
+        // Review stage stopped by Paperclip: back to review, then wake the reviewer (the assignee at that stage).
+        await ctx.issues.update(issue.id, { status: "in_review" }, companyId);
+        woke = await wake(issue.id, companyId);
       } else if (entry?.prevStatus) {
         // Was already open when the limit was set: no cancelled first run to retry, so wake it now.
         await ctx.issues.update(issue.id, { status: entry.prevStatus as "todo" | "in_progress", assigneeAgentId: assignee }, companyId);
@@ -216,6 +240,57 @@ const plugin = definePlugin({
       }
       await setQueue(projectId, queue);
       if (names.length) await log(companyId, `Run queue: queued existing work: ${names.join(", ")}`, undefined, { projectId });
+      return names;
+    }
+
+    const isReviewStage = (i: IssueLike) => {
+      const es = i.executionState;
+      return es?.status === "pending" && ["review", "approval"].includes(String(es.currentStageType))
+        && es.currentParticipant?.type === "agent" && es.currentParticipant.agentId === i.assigneeAgentId;
+    };
+
+    /** Blocked tasks that Paperclip's recovery stopped (not an agent or the board), with nothing left blocking them. */
+    async function stoppedTasks(companyId: string, projectId: string): Promise<(IssueLike & { kind: "review" | "run" })[]> {
+      const open = await projectIssues(companyId, projectId);
+      const queued = new Set((await getQueue(projectId)).map((e) => e.issueId));
+      const out: (IssueLike & { kind: "review" | "run" })[] = [];
+      for (const i of open) {
+        if (i.status !== "blocked" || !i.assigneeAgentId || i.executionRunId || queued.has(i.id)) continue;
+        const stamp = String(i.updatedAt ?? "");
+        let verdict = stoppedCache.get(i.id);
+        if (!verdict || verdict.updatedAt !== stamp) {
+          const comments = (await ctx.issues.listComments(i.id, companyId)) as unknown as
+            { body?: string | null; authorAgentId?: string | null; authorUserId?: string | null; createdAt?: string | Date }[];
+          const last = [...comments]
+            .filter((c) => !/^## Workspace Ready/.test(c.body ?? ""))
+            .sort((a, b) => Date.parse(String(b.createdAt)) - Date.parse(String(a.createdAt)))[0];
+          const stopped = Boolean(last && !last.authorAgentId && !last.authorUserId && RECOVERY_COMMENT.test(last.body ?? ""));
+          verdict = { updatedAt: stamp, stopped };
+          stoppedCache.set(i.id, verdict);
+        }
+        if (!verdict.stopped || !(await blockersDone(i.id, companyId))) continue;
+        const full = ((await ctx.issues.get(i.id, companyId)) as unknown as IssueLike | null) ?? i;
+        out.push({ ...full, kind: isReviewStage(full) ? "review" : "run" });
+      }
+      return out;
+    }
+
+    /** Put tasks Paperclip stopped back in the queue; they then start one at a time like any queued task. */
+    async function requeue(companyId: string, projectId: string, only?: Set<string>) {
+      const stopped = (await stoppedTasks(companyId, projectId)).filter((i) => !only || only.has(i.id));
+      const queue = await getQueue(projectId);
+      const now = new Date().toISOString();
+      for (const i of stopped) {
+        if (i.kind === "review") {
+          queue.push({ issueId: i.id, queuedAt: now, assigneeAgentId: i.assigneeAgentId, mode: "resume" });
+        } else {
+          await ctx.issues.update(i.id, { status: "backlog", assigneeAgentId: null }, companyId);
+          queue.push({ issueId: i.id, queuedAt: now, assigneeAgentId: i.assigneeAgentId, mode: "hold", prevStatus: "todo" });
+        }
+      }
+      await setQueue(projectId, queue);
+      const names = stopped.map((i) => `${i.identifier ?? i.id} (${i.kind === "review" ? "review stage" : "run"})`);
+      if (names.length) await log(companyId, `Run queue: requeued tasks Paperclip had stopped: ${names.join(", ")}`, undefined, { projectId });
       return names;
     }
 
@@ -347,6 +422,7 @@ const plugin = definePlugin({
           .sort((a, b) => order(a)[0] - order(b)[0] || order(a)[1] - order(b)[1])
           .map((e, n) => ({ ...view(byId.get(e.issueId)!), agent: e.assigneeAgentId ? agentName.get(e.assigneeAgentId) ?? null : null, position: n + 1, queuedAt: e.queuedAt })),
         lastActivityAt: lastActivity.has(projectId) ? new Date(lastActivity.get(projectId)!).toISOString() : null,
+        stopped: (await stoppedTasks(companyId, projectId)).map((i) => ({ ...view(i), kind: i.kind })),
       };
     });
 
@@ -381,6 +457,16 @@ const plugin = definePlugin({
         await setQueue(projectId, queue.filter((e) => e.issueId !== issueId));
         return { ok: true };
       });
+    });
+
+    ctx.actions.register("requeue", async (params) => {
+      const companyId = String(params.companyId ?? "");
+      const projectId = String(params.projectId ?? "");
+      if (!companyId || !projectId) throw new Error("companyId and projectId are required");
+      const ids = Array.isArray(params.issueIds) ? new Set((params.issueIds as unknown[]).map(String)) : undefined;
+      const requeued = await withLock(projectId, () => requeue(companyId, projectId, ids));
+      await withLock(projectId, () => pump(companyId, projectId, "requeue"));
+      return { ok: true, requeued };
     });
 
     // Before uninstalling: put every queued task back to todo, in every project (or one project).

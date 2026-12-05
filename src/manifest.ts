@@ -3,7 +3,7 @@ import type { PaperclipPluginManifestV1 } from "@paperclipai/plugin-sdk";
 const manifest: PaperclipPluginManifestV1 = {
   id: "coderunship.run-queue",
   apiVersion: 1,
-  version: "0.1.0",
+  version: "0.2.0",
   displayName: "Run queue",
   description:
     "Limit how many tasks run at once in a project. New tasks beyond the limit wait in a queue and start, highest priority first, as running tasks finish.",
@@ -15,6 +15,7 @@ const manifest: PaperclipPluginManifestV1 = {
     "projects.read",
     "agents.read",
     "issues.read",
+    "issue.comments.read",
     "issues.update",
     "issues.wakeup",
     "issue.relations.read",

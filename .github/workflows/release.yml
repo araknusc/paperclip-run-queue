@@ -1,8 +1,10 @@
 name: Release
 
-# Publishing a GitHub release (tag vX.Y.Z) runs the full check and publishes that exact commit to npm.
+# Publishing a GitHub release (tag vX.Y.Z) runs the full check and stages that exact commit on npm.
 # npm trusted publishing: npm trusts this repository and this workflow file, so no npm token is stored anywhere,
 # and every version gets a provenance attestation linking it to this run.
+# Staged publishing: the version goes live only after a maintainer approves it with 2FA on npmjs.com
+# (or `npm stage approve <stage-id>`), so a compromised GitHub account alone cannot publish.
 
 on:
   release:
@@ -13,7 +15,7 @@ permissions:
 
 jobs:
   publish:
-    name: Check and publish to npm
+    name: Check and stage on npm
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: npm
@@ -43,7 +45,13 @@ jobs:
       - run: npm run build
       - name: Unit tests with coverage (95% minimum)
         run: npm run coverage
-      - name: Publish
+      - name: Stage for publishing (a maintainer approves it with 2FA on npmjs.com)
         run: |
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then tag=next; else tag=latest; fi
-          npm publish --access public --provenance --tag "$tag"
+          npm stage publish --access public --provenance --tag "$tag"
+          {
+            echo "### Staged on npm: waiting for approval"
+            echo ""
+            echo "Approve it with 2FA at https://www.npmjs.com/package/@coderunship/paperclip-run-queue"
+            echo "(or run \`npm stage list @coderunship/paperclip-run-queue\`, then \`npm stage approve <stage-id>\`)."
+          } >> "$GITHUB_STEP_SUMMARY"

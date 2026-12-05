@@ -126,10 +126,12 @@ types.
 1. In a pull request, set the new version in `package.json` and `src/manifest.ts`, and add it to `CHANGELOG.md`.
 2. Merge it, then publish a GitHub release with the tag `vX.Y.Z` (for example `v0.2.0`).
 3. The **Release** workflow checks that the tag matches both versions, runs typecheck, build and the tests with the
-   95% coverage gate, and publishes that commit to npm with provenance. A tag with a suffix, such as
+   95% coverage gate, and stages that commit on npm with provenance.
+4. Approve the staged version with 2FA on npmjs.com (or `npm stage approve <stage-id>`). Only then does it go live. A tag with a suffix, such as
    `v0.3.0-beta.1`, publishes under the `next` dist-tag instead of `latest`.
 
-Publishing uses npm trusted publishing, so there is no npm token to store or rotate. Only maintainers can create
+Publishing uses npm trusted publishing (permission: stage publish), so there is no npm token to store or rotate,
+and no version goes live without a maintainer's 2FA approval. Only maintainers can create
 `v*` tags.
 
 ## Uninstall

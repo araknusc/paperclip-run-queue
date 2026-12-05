@@ -1,5 +1,7 @@
 # Run queue: a Paperclip plugin
 
+[![CI](https://github.com/araknusc/paperclip-run-queue/actions/workflows/ci.yml/badge.svg)](https://github.com/araknusc/paperclip-run-queue/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/araknusc/paperclip-run-queue/actions/workflows/codeql.yml/badge.svg)](https://github.com/araknusc/paperclip-run-queue/actions/workflows/codeql.yml)
 [![npm version](https://img.shields.io/npm/v/@coderunship/paperclip-run-queue.svg)](https://www.npmjs.com/package/@coderunship/paperclip-run-queue)
 [![GitHub release](https://img.shields.io/github/v/release/araknusc/paperclip-run-queue.svg)](https://github.com/araknusc/paperclip-run-queue/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -32,6 +34,12 @@ nothing enforces it yet. When it does, set it there and uninstall this plugin (s
 - **Safety net.** If tasks are queued but the project has had no runs for 30 minutes, the next one starts.
 - **The board overrides.** Moving a queued task to To do yourself starts it now and gives it back its agent.
   "Start now" in the panel does the same.
+- **Restart what Paperclip stopped.** During an outage or a usage limit, Paperclip's recovery gives up on some
+  tasks and moves them to Blocked ("the review stage has no live reviewer run", "the bounded retry budget is
+  spent"). The **Stopped by Paperclip** list in the Run queue tab shows these tasks, but only when nothing else
+  blocks them and the last comment is Paperclip's own. **Requeue** puts them back in the queue, so they restart one
+  at a time instead of all at once. A task at a review stage goes back to review and wakes its reviewer. Tasks an
+  agent or the board blocked on purpose are never listed.
 - **Audit.** Every queue, release and override is written to the activity log as `Run queue: …`.
 
 ## How it works
@@ -98,6 +106,16 @@ npm install
 npm run build
 paperclipai plugin install /absolute/path/to/paperclip-run-queue   # local, trusted install
 ```
+
+Tests use the SDK's test harness (`@paperclipai/plugin-sdk/testing`) and Vitest:
+
+```bash
+npm test            # unit tests
+npm run coverage    # with coverage; fails below 95% lines, branches, functions or statements
+```
+
+Every pull request runs typecheck, build, the tests with the 95% coverage gate, `npm audit`, dependency review
+and CodeQL security analysis.
 
 After changing the code, run `npm run build`, then disable and enable the plugin (Settings → Plugins, or
 `POST /api/plugins/<id>/disable` and `/enable`) so the worker loads the new build. `npm run typecheck` checks the

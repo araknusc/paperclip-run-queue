@@ -1,5 +1,10 @@
 # Run queue: a Paperclip plugin
 
+[![npm version](https://img.shields.io/npm/v/@coderunship/paperclip-run-queue.svg)](https://www.npmjs.com/package/@coderunship/paperclip-run-queue)
+[![GitHub release](https://img.shields.io/github/v/release/araknusc/paperclip-run-queue.svg)](https://github.com/araknusc/paperclip-run-queue/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Paperclip](https://img.shields.io/badge/Paperclip-2026.1117.0%2B-6f42c1.svg)](https://www.npmjs.com/package/paperclipai)
+
 Limits how many tasks run at once in a Paperclip project. New tasks beyond the limit wait in a queue and start
 automatically, highest priority first, as running tasks finish.
 
@@ -44,30 +49,59 @@ to fill free slots and apply the safety net.
 
 ## Install
 
-Requires Paperclip 2026.1117.0 or later and Node 24.11+.
+Requires Paperclip 2026.1117.0 or later.
+
+**1. Install the plugin** from npm:
 
 ```bash
-npm install
-npm run build
-# Local install (trusted code from this folder):
-paperclipai plugin install /absolute/path/to/paperclip-run-queue
-# or: curl -X POST http://127.0.0.1:3100/api/plugins/install -H "content-type: application/json" \
-#       -d '{"packageName":"/absolute/path/to/paperclip-run-queue","isLocalPath":true}'
+paperclipai plugin install @coderunship/paperclip-run-queue
 ```
 
-Then, for each company that uses it, save the plugin's settings once (Settings → Plugins → Run queue → Save,
-or `POST /api/plugins/<id>/config {"companyId":"<company id>","configJson":{}}`). This authorises the plugin's
-minute job to act for that company; without it the job fails with "company context is required".
+or through the API:
 
-Then open a project, choose the **Run queue** tab, and set the limit. Setting a limit also queues work that is
-already open in the project: tasks in To do or In progress (they get their status back when released) and tasks
-waiting at an agent's review stage (left as they are; releasing one wakes its reviewer).
+```bash
+curl -X POST http://127.0.0.1:3100/api/plugins/install   -H "content-type: application/json"   -d '{"packageName":"@coderunship/paperclip-run-queue"}'
+```
+
+**2. Save the plugin's settings once for each company that uses it**: Settings → Plugins → Run queue → Save, or
+
+```bash
+curl -X POST http://127.0.0.1:3100/api/plugins/<plugin id>/config   -H "content-type: application/json"   -d '{"companyId":"<company id>","configJson":{}}'
+```
+
+This authorises the plugin's minute job to act for that company. Without it the job fails with "company context
+is required".
+
+**3. Set a limit**: open a project, choose the **Run queue** tab, and enter the limit. Setting a limit also queues
+work that is already open in the project: tasks in To do or In progress (they get their status back when released)
+and tasks waiting at an agent's review stage (left as they are; releasing one wakes its reviewer).
+
+### Upgrade
+
+Upgrade in place: the queue, the limits and the settings are kept.
+
+```bash
+curl -X POST http://127.0.0.1:3100/api/plugins/<plugin id>/upgrade   -H "content-type: application/json" -d '{}'
+```
+
+This installs the latest version; add `"version":"0.2.0"` to the body to pin one. If a new version asks for
+more capabilities, Paperclip holds it for board approval before it runs.
+
+## Develop
+
+Requires Node 24.11 or later.
+
+```bash
+git clone https://github.com/araknusc/paperclip-run-queue.git
+cd paperclip-run-queue
+npm install
+npm run build
+paperclipai plugin install /absolute/path/to/paperclip-run-queue   # local, trusted install
+```
 
 After changing the code, run `npm run build`, then disable and enable the plugin (Settings → Plugins, or
-`POST /api/plugins/<id>/disable` and `/enable`) so the worker loads the new build.
-
-For other installations, publish the package to npm (public or a private registry) and install it by name:
-`paperclipai plugin install @coderunship/paperclip-run-queue`.
+`POST /api/plugins/<id>/disable` and `/enable`) so the worker loads the new build. `npm run typecheck` checks the
+types.
 
 ## Uninstall
 

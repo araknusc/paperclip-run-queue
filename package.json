@@ -1,6 +1,6 @@
 {
   "name": "@coderunship/paperclip-run-queue",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "Paperclip plugin: limit how many tasks run at once per project and queue the rest.",
   "license": "MIT",

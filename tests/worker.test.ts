@@ -207,6 +207,56 @@ describe("queue order", () => {
   });
 });
 
+describe("tasks a finished task unblocks", () => {
+  it("queues every task the gate unblocked and starts them one at a time", async () => {
+    const t = await boot();
+    const gate = issue({ status: "in_progress", executionRunId: "run-g" });
+    const other = issue({ status: "in_progress", projectId: OTHER });
+    const deps = [1, 2, 3].map(() => issue({ status: "blocked" }));
+    for (const d of deps) (d as any).blockedBy = [{ id: (gate as any).id }];
+    const stillBlocked = issue({ status: "blocked", blockedBy: [{ id: (gate as any).id }, { id: (other as any).id }] });
+    const unlimited = issue({ status: "blocked", projectId: OTHER, blockedBy: [{ id: (gate as any).id }] });
+    const started = issue({ status: "in_progress", executionRunId: "run-s", blockedBy: [{ id: (gate as any).id }] });
+    t.h.seed({ agents: [agent("a1")], issues: [gate, other, ...deps, stillBlocked, unlimited, started] });
+    await t.setLimit(1);
+
+    await t.h.ctx.issues.update((gate as any).id, { status: "done", executionRunId: null } as never, CO);
+    await t.updated((gate as any).id);
+
+    // The dependent that had already started holds the one slot, so all three wait.
+    const held = await Promise.all(deps.map((d) => t.get((d as any).id)));
+    expect(held.every((d) => d.status === "backlog" && d.assigneeAgentId === null)).toBe(true);
+    expect(t.queue()).toHaveLength(3);
+    // Left alone: a task with another open blocker, one in a project without a limit, one already running.
+    expect((await t.get((stillBlocked as any).id))).toMatchObject({ status: "blocked", assigneeAgentId: "a1" });
+    expect((await t.get((unlimited as any).id))).toMatchObject({ status: "blocked", assigneeAgentId: "a1" });
+    expect((await t.get((started as any).id))).toMatchObject({ status: "in_progress", assigneeAgentId: "a1" });
+    expect(t.h.logs.some((l) => l.message.includes("too late to queue an unblocked task"))).toBe(true);
+    expect(messages(t.h).some((m) => m.includes(`${(gate as any).identifier} finished; queued the tasks it unblocked`))).toBe(true);
+
+    // Updates to the finished gate later do not queue anything twice.
+    await t.updated((gate as any).id);
+    expect(t.queue()).toHaveLength(3);
+
+    // When the running task ends, exactly one of them starts, back in To do with its agent.
+    await t.h.ctx.issues.update((started as any).id, { status: "done", executionRunId: null } as never, CO);
+    await t.run("agent.run.finished", (started as any).id);
+    await vi.advanceTimersByTimeAsync(3 * MIN + 6_000);
+    const after = await Promise.all(deps.map((d) => t.get((d as any).id)));
+    expect(after.filter((d) => d.status === "todo" && d.assigneeAgentId === "a1")).toHaveLength(1);
+    expect(t.queue()).toHaveLength(2);
+  });
+
+  it("does nothing when the finished task blocks nothing", async () => {
+    const t = await boot();
+    const gate = issue({ status: "done" });
+    t.h.seed({ agents: [agent("a1")], issues: [gate] });
+    await t.setLimit(1);
+    await t.updated((gate as any).id);
+    expect(t.queue()).toEqual([]);
+  });
+});
+
 describe("minute job", () => {
   it("wakes a released task that has not run after 2 minutes", async () => {
     const t = await boot();

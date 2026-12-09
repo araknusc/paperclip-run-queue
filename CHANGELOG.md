@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.0-beta.1
+
+- **Queue the tasks a finished task unblocks.** When a task finishes, Paperclip wakes every task that was waiting
+  only on it, at once, so a gate that several tasks depend on could start them all together and break the limit.
+  In a limited project the plugin now takes those tasks off their agents as soon as the blocker finishes and queues
+  them; they start one at a time like any queued task. A dependent whose run has already started is left running.
+
 ## 0.2.0
 
 - **Requeue tasks Paperclip stopped.** A new "Stopped by Paperclip" list in the Run queue tab shows tasks

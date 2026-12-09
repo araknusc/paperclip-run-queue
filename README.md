@@ -28,6 +28,9 @@ nothing enforces it yet. When it does, set it there and uninstall this plugin (s
   and does not hold a slot.
 - **No deadlocks.** A task waiting on another task, or on the board, has no runs and so frees its slot. Tasks
   that open work is blocked by, and subtasks of a running task, go to the front of the queue.
+- **Tasks a finished task unblocks queue too.** When a task finishes, Paperclip wakes every task that was waiting
+  only on it, all at once. In a limited project the plugin takes those tasks off their agents straight away and
+  queues them, so a gate that unblocks five tasks starts them one at a time.
 - **Paused agents.** Nothing is released to a paused agent; its tasks wait until it is resumed.
 - **Order.** Priority (critical, high, medium, low), then the time it was queued. A queued task whose own
   blockers are unfinished waits for them.
@@ -51,6 +54,9 @@ start"). Releasing a task restores the assignee; Paperclip then re-runs the canc
 scheduled retry (about 30 seconds later), so its own admission, budget and blocker checks still apply. If
 nothing has run 2 minutes after a release, the plugin requests a wakeup through the host. One consequence: in a
 limited project, a new task starts about 30 seconds later than it otherwise would, even when a slot is free.
+
+The same applies when a task finishes: Paperclip wakes the tasks it unblocked ("issue_blockers_resolved") in the
+same transaction, and the plugin removes their assignees on the `issue.updated` event before those runs start.
 
 Events used: `issue.created`, `issue.updated`, `issue.relations.updated`, `agent.run.*`. A job runs every minute
 to fill free slots and apply the safety net.
@@ -146,6 +152,7 @@ Uninstalling without releasing leaves queued tasks in Backlog without an assigne
 
 - The limit is soft: a task already running when another needs to start for it (a subtask or a blocker) can
   briefly mean two runs in a project.
+- Reviewer wakes are not queued: when a task moves to review, Paperclip wakes its reviewer outside the queue.
 - A run that has already started is never stopped. If the plugin is disabled when tasks are created, they are
   not queued.
 - Tested on Paperclip 2026.1117.0 (Windows, local_trusted mode).

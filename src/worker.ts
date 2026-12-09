@@ -306,7 +306,9 @@ const plugin = definePlugin({
       debug.push({ at: new Date().toISOString(), type: event.eventType, actor: event.actorType ?? null, issue: issue?.identifier ?? null,
         status: issue?.status ?? null, run: issue?.executionRunId ?? null, lagMs: Date.now() - Date.parse(event.occurredAt) });
       if (debug.length > 50) debug.shift();
-      if (!issue?.projectId) return;
+      if (!issue) return;
+      if (TERMINAL.has(issue.status)) await holdUnblocked(issue, companyId);
+      if (!issue.projectId) return;
       issueProject.set(issue.id, issue.projectId);
       const projectId = issue.projectId;
       const settings = await getSettings(projectId);
@@ -344,6 +346,45 @@ const plugin = definePlugin({
           await log(companyId, `Run queue: ${issue.identifier} queued`, issue.id);
         }
       });
+    }
+
+    /**
+     * A task just finished. Paperclip wakes every task it was blocking whose blockers are now all done, in the same
+     * transaction ("issue_blockers_resolved"), so one gate closing can start many tasks at once. Take each such task
+     * off its agent straight away (cancelling that pending run, as for a new task) and queue it; `pump` then starts
+     * them one at a time. All dependents are handled in parallel: the runs start about a second after the event.
+     */
+    async function holdUnblocked(done: IssueLike, companyId: string) {
+      const rel = await ctx.issues.relations.get(done.id, companyId);
+      if (!rel.blocks.length) return;
+      const held = await Promise.all(rel.blocks.map(async (b) => {
+        const dep = (await ctx.issues.get(b.id, companyId)) as unknown as IssueLike | null;
+        if (!dep?.projectId || TERMINAL.has(dep.status) || !dep.assigneeAgentId) return null;
+        if (!(await getSettings(dep.projectId))?.limit) return null;
+        if (!(await blockersDone(dep.id, companyId))) return null;
+        if (dep.executionRunId) {
+          ctx.logger.warn("too late to queue an unblocked task: run already started", { issue: dep.identifier });
+          return null;
+        }
+        await ctx.issues.update(dep.id, { status: "backlog", assigneeAgentId: null }, companyId);
+        return dep;
+      }));
+      const byProject = new Map<string, IssueLike[]>();
+      for (const dep of held) if (dep) byProject.set(dep.projectId!, [...(byProject.get(dep.projectId!) ?? []), dep]);
+      for (const [projectId, deps] of byProject) {
+        await withLock(projectId, async () => {
+          const queue = await getQueue(projectId);
+          const now = new Date().toISOString();
+          for (const dep of deps) {
+            if (queue.some((e) => e.issueId === dep.id)) continue;
+            // prevStatus "todo": on release the task goes back to its agent in To do and is woken (its first run was cancelled).
+            queue.push({ issueId: dep.id, queuedAt: now, assigneeAgentId: dep.assigneeAgentId, mode: "hold", prevStatus: "todo" });
+          }
+          await setQueue(projectId, queue);
+          await log(companyId, `Run queue: ${done.identifier ?? done.id} finished; queued the tasks it unblocked: ${deps.map((d) => d.identifier ?? d.id).join(", ")}`, undefined, { projectId });
+          await pump(companyId, projectId, "unblocked");
+        });
+      }
     }
 
     async function onRun(event: PluginEvent<{ issueId?: string | null }>) {

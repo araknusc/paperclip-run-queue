@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.0
+## 0.3.0-beta.1
 
 - **Queue the tasks a finished task unblocks.** When a task finishes, Paperclip wakes every task that was waiting
   only on it, at once, so a gate that several tasks depend on could start them all together and break the limit.

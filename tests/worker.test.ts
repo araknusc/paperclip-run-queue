@@ -290,16 +290,19 @@ describe("minute job", () => {
     expect(messages(t.h).some((m) => m.includes("no run 2 minutes"))).toBe(false);
   });
 
-  it("starts the next task when a project has been idle for 30 minutes, even at the limit", async () => {
+  it("does not start a second task while a long run is live; starts one if that run looks stuck after 2 hours", async () => {
     const t = await boot();
-    const stuck = issue({ status: "in_progress", executionRunId: "run-1" });
+    const long = issue({ status: "in_progress", executionRunId: "run-1" });
     const a = issue();
-    t.h.seed({ agents: [agent("a1")], issues: [stuck, a] });
+    t.h.seed({ agents: [agent("a1")], issues: [long, a] });
     await t.setLimit(1);
     await t.created((a as any).id);
-    vi.advanceTimersByTime(31 * MIN);
+    vi.advanceTimersByTime(61 * MIN); // a QA gate's timing run: no run events for an hour
     await t.h.runJob("pump");
-    expect(messages(t.h).some((m) => /started .* \(project idle for 31 min\)/.test(m))).toBe(true);
+    expect(messages(t.h).some((m) => /started /.test(m))).toBe(false);
+    vi.advanceTimersByTime(60 * MIN);
+    await t.h.runJob("pump");
+    expect(messages(t.h).some((m) => /started .* \(no run event for 121 min; the running task may be stuck\)/.test(m))).toBe(true);
   });
 });
 

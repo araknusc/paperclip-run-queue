@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0-beta.2
+
+- Fix: the 30-minute safety net started a second task while a long run was still going. It measured the time since
+  the last run event, so any run longer than 30 minutes (a QA gate running timing benchmarks) let the next task in.
+  While a task has a live run, the safety net now waits 2 hours without a run event before treating it as stuck.
+
 ## 0.3.0-beta.1
 
 - **Queue the tasks a finished task unblocks.** When a task finishes, Paperclip wakes every task that was waiting

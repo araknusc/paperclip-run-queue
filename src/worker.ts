@@ -31,6 +31,9 @@ const outsideInvocation = AsyncResource.bind(<T>(fn: () => Promise<T>): Promise<
 
 const RECENT_MS = 3 * 60_000;
 const IDLE_RELEASE_MS = 30 * 60_000;
+// A run can legitimately take an hour (a QA gate's timing runs). Only after this long with no run event is a task
+// that still shows a live run treated as stuck.
+const STUCK_RUN_MS = 2 * 60 * 60_000;
 const TERMINAL = new Set(["done", "cancelled"]);
 const PRIORITY_RANK: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
 
@@ -194,7 +197,9 @@ const plugin = definePlugin({
       const candidates = [...queue].sort((a, b) => { const x = key(a), y = key(b); return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]; });
       let running = open.filter((i) => !queued.has(i.id) && isRunning(i)).length;
       const idleFor = Date.now() - Math.max(lastActivity.get(projectId) ?? startedAt, startedAt);
-      let idleRelease = reason === "job" && idleFor > IDLE_RELEASE_MS;
+      // Safety net. With a live run in the project, its silence means a long run, not an idle project: wait much longer.
+      const live = open.some((i) => !queued.has(i.id) && Boolean(i.executionRunId));
+      let idleRelease = reason === "job" && idleFor > (live ? STUCK_RUN_MS : IDLE_RELEASE_MS);
       const skips: string[] = [];
 
       for (const e of candidates) {
@@ -202,7 +207,7 @@ const plugin = definePlugin({
         const issue = byId.get(e.issueId)!;
         if (e.assigneeAgentId && paused.has(e.assigneeAgentId)) { skips.push(`${issue.identifier}: agent paused`); continue; }
         if (!(await blockersDone(issue.id, companyId))) { skips.push(`${issue.identifier}: blockers open`); continue; }
-        const started = await release(companyId, projectId, issue, idleRelease ? `project idle for ${Math.round(idleFor / 60000)} min` : "slot free", e);
+        const started = await release(companyId, projectId, issue, idleRelease ? (live ? `no run event for ${Math.round(idleFor / 60000)} min; the running task may be stuck` : `project idle for ${Math.round(idleFor / 60000)} min`) : "slot free", e);
         queue = queue.filter((x) => x.issueId !== e.issueId);
         if (!started) { skips.push(`${issue.identifier}: wake declined`); continue; }
         running++;

@@ -34,7 +34,9 @@ nothing enforces it yet. When it does, set it there and uninstall this plugin (s
 - **Paused agents.** Nothing is released to a paused agent; its tasks wait until it is resumed.
 - **Order.** Priority (critical, high, medium, low), then the time it was queued. A queued task whose own
   blockers are unfinished waits for them.
-- **Safety net.** If tasks are queued but the project has had no runs for 30 minutes, the next one starts.
+- **Safety net.** If tasks are queued but the project has had no runs for 30 minutes, the next one starts. While a
+  task has a live run, the plugin waits 2 hours without any run event before treating that run as stuck, so a long
+  run (an hour of timing runs, say) does not let a second task in.
 - **The board overrides.** Moving a queued task to To do yourself starts it now and gives it back its agent.
   "Start now" in the panel does the same.
 - **Restart what Paperclip stopped.** During an outage or a usage limit, Paperclip's recovery gives up on some
